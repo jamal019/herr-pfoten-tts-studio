@@ -3,6 +3,7 @@ from tkinter import filedialog, messagebox
 import threading
 import json
 import os
+import re
 import time
 import subprocess
 import numpy as np
@@ -21,12 +22,14 @@ DEFAULT_SETTINGS = {
     "temperature": 0.8,
     "kurze_pause": 0.4,
     "lange_pause": 0.8,
-    "pause_mode": "Gleiche Pause überall",
     "ref_audio": DEFAULT_REF_AUDIO,
     "output_path": DEFAULT_OUTPUT,
     "last_text": "",
-    "manual_split": False,
 }
+
+TAG_RE = re.compile(
+    r"^\[exp:([\d.]+)\]\[cfg:([\d.]+)\]\[temp:([\d.]+)\]\[pause:([\d.]+)\]\s*$"
+)
 
 _model = None
 
@@ -39,71 +42,71 @@ def get_model():
     return _model
 
 
-def split_text(text, manual_mode):
-    if manual_mode:
-        chunks = [c.strip() for c in text.split("---") if c.strip()]
-    else:
-        chunks = [c.strip() for c in text.split("\n\n") if c.strip()]
+def parse_chunks(text, global_settings):
+    raw_blocks = [b.strip() for b in text.split("\n\n") if b.strip()]
+    chunks = []
+    for block in raw_blocks:
+        lines = block.splitlines()
+        m = TAG_RE.match(lines[-1].strip()) if lines else None
+        if m:
+            chunk_text = "\n".join(lines[:-1]).strip()
+            exp   = float(m.group(1))
+            cfg   = float(m.group(2))
+            temp  = float(m.group(3))
+            pause = float(m.group(4))
+            has_tags = True
+        else:
+            chunk_text = block
+            exp   = global_settings["exaggeration"]
+            cfg   = global_settings["cfg_weight"]
+            temp  = global_settings["temperature"]
+            pause = global_settings["kurze_pause"]
+            has_tags = False
+
+        if chunk_text:
+            chunks.append({
+                "text": chunk_text,
+                "exaggeration": exp,
+                "cfg_weight": cfg,
+                "temperature": temp,
+                "pause": pause,
+                "has_tags": has_tags,
+            })
     return chunks
 
 
-def count_sections(text, manual_mode):
-    return len(split_text(text, manual_mode))
-
-
-def get_silence(sr, duration):
-    return np.zeros(int(sr * duration), dtype=np.float32)
+def silence(sr, seconds):
+    return np.zeros(int(sr * seconds), dtype=np.float32)
 
 
 def generate_audio(text, settings, progress_cb, status_cb, cancel_flag):
-    manual_mode = settings.get("manual_split", False)
-    chunks = split_text(text, manual_mode)
+    chunks = parse_chunks(text, settings)
     if not chunks:
-        return None, 0
+        return None, None
 
     model = get_model()
-    ref_audio = settings["ref_audio"]
-    pause_mode = settings["pause_mode"]
-    kurze = settings["kurze_pause"]
-    lange = settings["lange_pause"]
-
-    all_audio = []
-    sr = None
+    ref = settings["ref_audio"]
+    sr = 24000
+    parts = []
     total = len(chunks)
 
-    raw_chunks = text.split("---") if manual_mode else text.split("\n\n")
-    has_blank_after = []
-    for i, raw in enumerate(raw_chunks):
-        if i + 1 < len(raw_chunks):
-            has_blank_after.append(raw_chunks[i + 1].strip() == "")
-        else:
-            has_blank_after.append(False)
-
-    chunk_blank_flags = []
-    raw_idx = 0
-    for chunk in chunks:
-        while raw_idx < len(raw_chunks) and raw_chunks[raw_idx].strip() != chunk:
-            raw_idx += 1
-        if raw_idx < len(raw_chunks):
-            chunk_blank_flags.append(has_blank_after[raw_idx])
-            raw_idx += 1
-        else:
-            chunk_blank_flags.append(False)
-
-    for i, chunk in enumerate(chunks):
+    for i, c in enumerate(chunks):
         if cancel_flag():
-            return None, 0
+            return None, None
 
-        preview = chunk[:60] + "..." if len(chunk) > 60 else chunk
+        preview = c["text"][:60].replace("\n", " ")
+        if len(c["text"]) > 60:
+            preview += "..."
         status_cb(f"Abschnitt {i + 1} von {total}: {preview}")
-        progress_cb(int((i / total) * 100))
+        progress_cb(int(i / total * 100))
 
         wav = model.generate(
-            chunk,
-            audio_prompt_path=ref_audio,
-            exaggeration=settings["exaggeration"],
-            cfg_weight=settings["cfg_weight"],
-            temperature=settings["temperature"],
+            c["text"],
+            language_id="de",
+            audio_prompt_path=ref,
+            exaggeration=c["exaggeration"],
+            cfg_weight=c["cfg_weight"],
+            temperature=c["temperature"],
         )
 
         if hasattr(wav, "numpy"):
@@ -113,30 +116,18 @@ def generate_audio(text, settings, progress_cb, status_cb, cancel_flag):
         else:
             audio_np = np.array(wav).squeeze()
 
-        if sr is None:
-            sr = 24000
+        parts.append(audio_np.astype(np.float32))
+        parts.append(silence(sr, c["pause"]))
 
-        all_audio.append(audio_np)
-
-        if i < total - 1:
-            if pause_mode == "Gleiche Pause überall":
-                pause_dur = kurze
-            elif pause_mode == "Lange Pause nach leerem Absatz":
-                pause_dur = lange if chunk_blank_flags[i] else kurze
-            else:
-                pause_dur = lange if chunk.rstrip().endswith((".", "!", "?")) else kurze
-
-            all_audio.append(get_silence(sr, pause_dur))
-
-    final_audio = np.concatenate(all_audio)
-    return final_audio, sr
+    progress_cb(100)
+    return np.concatenate(parts), sr
 
 
 class App(ctk.CTk):
     def __init__(self):
         super().__init__()
         self.title("Herr Pfoten TTS Studio")
-        self.geometry("900x700")
+        self.geometry("1000x750")
         self.resizable(False, False)
 
         self.settings = self._load_settings()
@@ -145,18 +136,20 @@ class App(ctk.CTk):
 
         self._build_ui()
         self._apply_settings()
-        self._update_section_count()
+        self._update_preview()
 
         self.protocol("WM_DELETE_WINDOW", self._on_close)
+
+    # ── persistence ──────────────────────────────────────────────────────────
 
     def _load_settings(self):
         if os.path.exists(SETTINGS_PATH):
             try:
                 with open(SETTINGS_PATH, "r", encoding="utf-8") as f:
                     loaded = json.load(f)
-                settings = dict(DEFAULT_SETTINGS)
-                settings.update(loaded)
-                return settings
+                s = dict(DEFAULT_SETTINGS)
+                s.update(loaded)
+                return s
             except Exception:
                 pass
         return dict(DEFAULT_SETTINGS)
@@ -173,23 +166,25 @@ class App(ctk.CTk):
         self._save_settings()
         self.destroy()
 
+    # ── UI construction ───────────────────────────────────────────────────────
+
     def _build_ui(self):
         self.grid_columnconfigure(0, weight=6)
         self.grid_columnconfigure(1, weight=4)
         self.grid_rowconfigure(0, weight=1)
-
         self._build_left()
         self._build_right()
 
     def _build_left(self):
         left = ctk.CTkFrame(self, corner_radius=0)
         left.grid(row=0, column=0, sticky="nsew", padx=(10, 5), pady=10)
-        left.grid_rowconfigure(1, weight=1)
+        left.grid_rowconfigure(1, weight=3)
+        left.grid_rowconfigure(3, weight=1)
         left.grid_columnconfigure(0, weight=1)
 
-        ctk.CTkLabel(left, text="Skript", font=ctk.CTkFont(size=14, weight="bold")).grid(
-            row=0, column=0, sticky="w", padx=10, pady=(10, 2)
-        )
+        ctk.CTkLabel(
+            left, text="Skript", font=ctk.CTkFont(size=14, weight="bold")
+        ).grid(row=0, column=0, sticky="w", padx=10, pady=(10, 2))
 
         self.text_input = ctk.CTkTextbox(
             left,
@@ -199,21 +194,19 @@ class App(ctk.CTk):
         self.text_input.grid(row=1, column=0, sticky="nsew", padx=10, pady=(0, 4))
         self.text_input.bind("<KeyRelease>", self._on_text_change)
 
-        meta_frame = ctk.CTkFrame(left, fg_color="transparent")
-        meta_frame.grid(row=2, column=0, sticky="ew", padx=10, pady=(0, 4))
-        meta_frame.grid_columnconfigure(1, weight=1)
+        ctk.CTkLabel(
+            left, text="Vorschau", font=ctk.CTkFont(size=12, weight="bold")
+        ).grid(row=2, column=0, sticky="w", padx=10, pady=(4, 2))
 
-        self.section_label = ctk.CTkLabel(meta_frame, text="0 Abschnitte erkannt")
-        self.section_label.grid(row=0, column=0, sticky="w")
-
-        self.manual_var = ctk.BooleanVar(value=self.settings.get("manual_split", False))
-        manual_cb = ctk.CTkCheckBox(
-            meta_frame,
-            text='Manuelle Aufteilung mit "---"',
-            variable=self.manual_var,
-            command=self._on_setting_change,
+        self.preview_box = ctk.CTkTextbox(
+            left,
+            font=ctk.CTkFont(family="Courier New", size=11),
+            state="disabled",
+            wrap="none",
+            fg_color=("gray90", "gray17"),
+            height=140,
         )
-        manual_cb.grid(row=0, column=1, sticky="e")
+        self.preview_box.grid(row=3, column=0, sticky="nsew", padx=10, pady=(0, 6))
 
         self.generate_btn = ctk.CTkButton(
             left,
@@ -222,10 +215,11 @@ class App(ctk.CTk):
             height=44,
             command=self._start_generation,
         )
-        self.generate_btn.grid(row=3, column=0, sticky="ew", padx=10, pady=(4, 4))
+        self.generate_btn.grid(row=4, column=0, sticky="ew", padx=10, pady=(0, 4))
 
+        # progress (hidden until generation)
         self.progress_frame = ctk.CTkFrame(left, fg_color="transparent")
-        self.progress_frame.grid(row=4, column=0, sticky="ew", padx=10, pady=(0, 4))
+        self.progress_frame.grid(row=5, column=0, sticky="ew", padx=10, pady=(0, 4))
         self.progress_frame.grid_columnconfigure(0, weight=1)
         self.progress_frame.grid_remove()
 
@@ -234,7 +228,7 @@ class App(ctk.CTk):
         self.progress_bar.grid(row=0, column=0, sticky="ew", pady=(0, 4))
 
         self.status_label = ctk.CTkLabel(
-            self.progress_frame, text="", wraplength=480, justify="left"
+            self.progress_frame, text="", wraplength=520, justify="left"
         )
         self.status_label.grid(row=1, column=0, sticky="w")
 
@@ -247,8 +241,9 @@ class App(ctk.CTk):
         )
         self.cancel_btn.grid(row=2, column=0, sticky="ew", pady=(4, 0))
 
+        # result (hidden until done)
         self.result_frame = ctk.CTkFrame(left, fg_color="transparent")
-        self.result_frame.grid(row=5, column=0, sticky="ew", padx=10, pady=(0, 10))
+        self.result_frame.grid(row=6, column=0, sticky="ew", padx=10, pady=(0, 10))
         self.result_frame.grid_columnconfigure(0, weight=1)
         self.result_frame.grid_remove()
 
@@ -257,91 +252,62 @@ class App(ctk.CTk):
         )
         self.success_label.grid(row=0, column=0, sticky="w")
 
-        self.open_folder_btn = ctk.CTkButton(
+        ctk.CTkButton(
             self.result_frame,
-            text="Datei öffnen",
+            text="Ordner öffnen",
             command=self._open_output_folder,
-        )
-        self.open_folder_btn.grid(row=1, column=0, sticky="ew", pady=(4, 0))
+        ).grid(row=1, column=0, sticky="ew", pady=(4, 0))
 
     def _build_right(self):
         right = ctk.CTkScrollableFrame(self, corner_radius=0)
         right.grid(row=0, column=1, sticky="nsew", padx=(5, 10), pady=10)
         right.grid_columnconfigure(0, weight=1)
 
-        def section(parent, text, row):
+        def section(text, row):
             ctk.CTkLabel(
-                parent, text=text, font=ctk.CTkFont(size=13, weight="bold")
+                right, text=text, font=ctk.CTkFont(size=13, weight="bold")
             ).grid(row=row, column=0, sticky="w", pady=(14, 4))
 
-        def slider_row(parent, row, label, key, from_, to, step, default):
-            frame = ctk.CTkFrame(parent, fg_color="transparent")
-            frame.grid(row=row, column=0, sticky="ew", pady=2)
-            frame.grid_columnconfigure(1, weight=1)
-
+        def slider_row(row, label, key, from_, to, step, default):
+            f = ctk.CTkFrame(right, fg_color="transparent")
+            f.grid(row=row, column=0, sticky="ew", pady=2)
+            f.grid_columnconfigure(1, weight=1)
             val_var = ctk.StringVar(value=f"{self.settings.get(key, default):.2f}")
-            ctk.CTkLabel(frame, text=label, width=160, anchor="w").grid(
-                row=0, column=0, sticky="w"
-            )
-            val_label = ctk.CTkLabel(frame, textvariable=val_var, width=40)
-            val_label.grid(row=0, column=2, sticky="e", padx=(4, 0))
-
-            steps = round((to - from_) / step)
-            slider = ctk.CTkSlider(
-                frame,
+            ctk.CTkLabel(f, text=label, width=170, anchor="w").grid(row=0, column=0, sticky="w")
+            ctk.CTkLabel(f, textvariable=val_var, width=42).grid(row=0, column=2, sticky="e", padx=(4, 0))
+            sl = ctk.CTkSlider(
+                f,
                 from_=from_,
                 to=to,
-                number_of_steps=steps,
+                number_of_steps=round((to - from_) / step),
                 command=lambda v, k=key, var=val_var: self._on_slider(k, v, var),
             )
-            slider.set(self.settings.get(key, default))
-            slider.grid(row=0, column=1, sticky="ew", padx=(4, 4))
-            return slider
+            sl.set(self.settings.get(key, default))
+            sl.grid(row=0, column=1, sticky="ew", padx=(4, 4))
+            return sl
 
         r = 0
-        section(right, "Audio Einstellungen", r); r += 1
+        section("Globale Einstellungen", r); r += 1
+        self.sl_exp  = slider_row(r, "Ausdrucksstärke", "exaggeration", 0.25, 2.0, 0.05, 0.75); r += 1
+        self.sl_cfg  = slider_row(r, "Sprechtempo",     "cfg_weight",   0.0,  1.0, 0.05, 0.2);  r += 1
+        self.sl_temp = slider_row(r, "Natürlichkeit",   "temperature",  0.5,  1.5, 0.05, 0.8);  r += 1
+        self.sl_kurz = slider_row(r, "Kurze Pause (s)", "kurze_pause",  0.1,  1.5, 0.1,  0.4);  r += 1
+        self.sl_lang = slider_row(r, "Lange Pause (s)", "lange_pause",  0.3,  2.0, 0.1,  0.8);  r += 1
 
-        self.slider_exaggeration = slider_row(right, r, "Ausdrucksstärke", "exaggeration", 0.25, 2.0, 0.05, 0.75); r += 1
-        self.slider_cfg = slider_row(right, r, "Sprechtempo", "cfg_weight", 0.0, 1.0, 0.05, 0.2); r += 1
-        self.slider_temp = slider_row(right, r, "Natürlichkeit", "temperature", 0.5, 1.5, 0.05, 0.8); r += 1
-        self.slider_kurz = slider_row(right, r, "Kurze Pause (s)", "kurze_pause", 0.1, 1.5, 0.1, 0.4); r += 1
-        self.slider_lang = slider_row(right, r, "Lange Pause (s)", "lange_pause", 0.3, 2.0, 0.1, 0.8); r += 1
-
-        ctk.CTkLabel(right, text="Pausen-Modus", anchor="w").grid(
-            row=r, column=0, sticky="w", pady=(8, 2)
-        ); r += 1
-
-        self.pause_mode_var = ctk.StringVar(value=self.settings.get("pause_mode", "Gleiche Pause überall"))
-        self.pause_dropdown = ctk.CTkOptionMenu(
-            right,
-            variable=self.pause_mode_var,
-            values=[
-                "Gleiche Pause überall",
-                "Lange Pause nach leerem Absatz",
-                "Automatisch nach Satzzeichen",
-            ],
-            command=lambda v: self._on_setting_change(),
-        )
-        self.pause_dropdown.grid(row=r, column=0, sticky="ew", pady=(0, 4)); r += 1
-
-        section(right, "Referenz-Stimme", r); r += 1
-
+        section("Referenz-Stimme", r); r += 1
         self.ref_var = ctk.StringVar(value=self.settings.get("ref_audio", DEFAULT_REF_AUDIO))
-        ref_entry = ctk.CTkEntry(right, textvariable=self.ref_var)
-        ref_entry.grid(row=r, column=0, sticky="ew"); r += 1
-        ref_entry.bind("<FocusOut>", lambda e: self._on_path_change("ref_audio", self.ref_var))
-
+        ref_e = ctk.CTkEntry(right, textvariable=self.ref_var)
+        ref_e.grid(row=r, column=0, sticky="ew"); r += 1
+        ref_e.bind("<FocusOut>", lambda e: self._sync_path("ref_audio", self.ref_var))
         ctk.CTkButton(right, text="Durchsuchen", command=self._browse_ref).grid(
             row=r, column=0, sticky="ew", pady=(2, 4)
         ); r += 1
 
-        section(right, "Ausgabe", r); r += 1
-
+        section("Ausgabe", r); r += 1
         self.out_var = ctk.StringVar(value=self.settings.get("output_path", DEFAULT_OUTPUT))
-        out_entry = ctk.CTkEntry(right, textvariable=self.out_var)
-        out_entry.grid(row=r, column=0, sticky="ew"); r += 1
-        out_entry.bind("<FocusOut>", lambda e: self._on_path_change("output_path", self.out_var))
-
+        out_e = ctk.CTkEntry(right, textvariable=self.out_var)
+        out_e.grid(row=r, column=0, sticky="ew"); r += 1
+        out_e.bind("<FocusOut>", lambda e: self._sync_path("output_path", self.out_var))
         ctk.CTkButton(right, text="Durchsuchen", command=self._browse_output).grid(
             row=r, column=0, sticky="ew", pady=(2, 4)
         ); r += 1
@@ -354,40 +320,51 @@ class App(ctk.CTk):
             command=self._reset_settings,
         ).grid(row=r, column=0, sticky="ew", pady=(14, 4))
 
-    def _apply_settings(self):
-        last_text = self.settings.get("last_text", "")
-        if last_text:
-            self.text_input.insert("1.0", last_text)
+    # ── event handlers ────────────────────────────────────────────────────────
 
-    def _on_text_change(self, event=None):
-        self._update_section_count()
+    def _apply_settings(self):
+        last = self.settings.get("last_text", "")
+        if last:
+            self.text_input.insert("1.0", last)
+
+    def _on_text_change(self, _event=None):
+        self._update_preview()
         self.settings["last_text"] = self.text_input.get("1.0", "end-1c")
 
-    def _update_section_count(self):
+    def _update_preview(self):
         text = self.text_input.get("1.0", "end-1c")
-        manual = self.manual_var.get()
-        n = count_sections(text, manual)
-        self.section_label.configure(text=f"{n} Abschnitte erkannt")
+        chunks = parse_chunks(text, self.settings)
+        lines = []
+        for i, c in enumerate(chunks):
+            snippet = c["text"][:50].replace("\n", " ")
+            if len(c["text"]) > 50:
+                snippet += "..."
+            tag = "" if c["has_tags"] else " (global)"
+            lines.append(
+                f'Chunk {i+1}: "{snippet}" '
+                f'exp:{c["exaggeration"]:.2f} cfg:{c["cfg_weight"]:.2f} '
+                f'temp:{c["temperature"]:.2f} pause:{c["pause"]:.1f}s{tag}'
+            )
+        content = "\n".join(lines) if lines else "Kein Text erkannt."
+        self.preview_box.configure(state="normal")
+        self.preview_box.delete("1.0", "end")
+        self.preview_box.insert("1.0", content)
+        self.preview_box.configure(state="disabled")
 
     def _on_slider(self, key, value, val_var):
         self.settings[key] = round(float(value), 3)
         val_var.set(f"{float(value):.2f}")
+        self._update_preview()
         self._save_settings()
 
-    def _on_setting_change(self):
-        self.settings["manual_split"] = self.manual_var.get()
-        self.settings["pause_mode"] = self.pause_mode_var.get()
-        self._update_section_count()
-        self._save_settings()
-
-    def _on_path_change(self, key, var):
+    def _sync_path(self, key, var):
         self.settings[key] = var.get()
         self._save_settings()
 
     def _browse_ref(self):
         path = filedialog.askopenfilename(
             title="Referenz-Audio wählen",
-            filetypes=[("Audio Dateien", "*.wav *.mp3"), ("Alle Dateien", "*.*")],
+            filetypes=[("Audio", "*.wav *.mp3"), ("Alle", "*.*")],
         )
         if path:
             self.ref_var.set(path)
@@ -398,7 +375,7 @@ class App(ctk.CTk):
         path = filedialog.asksaveasfilename(
             title="Ausgabepfad wählen",
             defaultextension=".wav",
-            filetypes=[("WAV Dateien", "*.wav")],
+            filetypes=[("WAV", "*.wav")],
         )
         if path:
             self.out_var.set(path)
@@ -407,16 +384,17 @@ class App(ctk.CTk):
 
     def _reset_settings(self):
         self.settings = dict(DEFAULT_SETTINGS)
-        self.manual_var.set(False)
-        self.pause_mode_var.set("Gleiche Pause überall")
+        self.sl_exp.set(0.75)
+        self.sl_cfg.set(0.2)
+        self.sl_temp.set(0.8)
+        self.sl_kurz.set(0.4)
+        self.sl_lang.set(0.8)
         self.ref_var.set(DEFAULT_REF_AUDIO)
         self.out_var.set(DEFAULT_OUTPUT)
-        self.slider_exaggeration.set(0.75)
-        self.slider_cfg.set(0.2)
-        self.slider_temp.set(0.8)
-        self.slider_kurz.set(0.4)
-        self.slider_lang.set(0.8)
+        self._update_preview()
         self._save_settings()
+
+    # ── generation ────────────────────────────────────────────────────────────
 
     def _start_generation(self):
         if self._is_generating:
@@ -429,26 +407,23 @@ class App(ctk.CTk):
         self._cancel_requested = False
         self._is_generating = True
         self.generate_btn.configure(state="disabled")
-        self.progress_frame.grid()
         self.result_frame.grid_remove()
+        self.progress_frame.grid()
         self.progress_bar.set(0)
         self.status_label.configure(text="Modell wird geladen...")
 
-        current_settings = dict(self.settings)
-        current_settings["manual_split"] = self.manual_var.get()
-        current_settings["pause_mode"] = self.pause_mode_var.get()
-        current_settings["ref_audio"] = self.ref_var.get()
-        current_settings["output_path"] = self.out_var.get()
+        run_settings = dict(self.settings)
+        run_settings["ref_audio"] = self.ref_var.get()
+        run_settings["output_path"] = self.out_var.get()
 
-        t = threading.Thread(
-            target=self._generation_worker,
-            args=(text, current_settings),
+        threading.Thread(
+            target=self._worker,
+            args=(text, run_settings),
             daemon=True,
-        )
-        t.start()
+        ).start()
 
-    def _generation_worker(self, text, settings):
-        start = time.time()
+    def _worker(self, text, settings):
+        t0 = time.time()
         try:
             audio, sr = generate_audio(
                 text,
@@ -460,25 +435,26 @@ class App(ctk.CTk):
             if self._cancel_requested:
                 self.after(0, self._on_cancelled)
                 return
-            if audio is None or sr is None:
+            if audio is None:
                 self.after(0, lambda: messagebox.showerror("Fehler", "Kein Audio erzeugt."))
                 self.after(0, self._reset_ui)
                 return
 
-            out_path = settings["output_path"]
-            os.makedirs(os.path.dirname(out_path), exist_ok=True)
-            sf.write(out_path, audio, sr)
-            elapsed = round(time.time() - start, 1)
-            self.after(0, lambda: self._on_success(elapsed))
-        except Exception as e:
-            self.after(0, lambda: messagebox.showerror("Fehler bei der Generierung", str(e)))
+            out = settings["output_path"]
+            d = os.path.dirname(os.path.abspath(out))
+            os.makedirs(d, exist_ok=True)
+            sf.write(out, audio, sr)
+            elapsed = round(time.time() - t0, 1)
+            self.after(0, lambda: self._on_success(elapsed, out))
+        except Exception as exc:
+            self.after(0, lambda: messagebox.showerror("Generierungsfehler", str(exc)))
             self.after(0, self._reset_ui)
 
-    def _set_progress(self, value):
-        self.after(0, lambda: self.progress_bar.set(value / 100))
+    def _set_progress(self, pct):
+        self.after(0, lambda: self.progress_bar.set(pct / 100))
 
-    def _set_status(self, text):
-        self.after(0, lambda: self.status_label.configure(text=text))
+    def _set_status(self, msg):
+        self.after(0, lambda: self.status_label.configure(text=msg))
 
     def _cancel_generation(self):
         self._cancel_requested = True
@@ -488,13 +464,11 @@ class App(ctk.CTk):
         self._reset_ui()
         self.status_label.configure(text="Abgebrochen.")
 
-    def _on_success(self, elapsed):
+    def _on_success(self, elapsed, out_path):
         self._reset_ui()
         self.progress_frame.grid_remove()
         self.result_frame.grid()
-        self.success_label.configure(
-            text=f"Fertig in {elapsed}s  →  {self.settings['output_path']}"
-        )
+        self.success_label.configure(text=f"Fertig in {elapsed}s  →  {out_path}")
 
     def _reset_ui(self):
         self._is_generating = False
@@ -502,7 +476,7 @@ class App(ctk.CTk):
 
     def _open_output_folder(self):
         path = self.settings.get("output_path", DEFAULT_OUTPUT)
-        folder = os.path.dirname(path)
+        folder = os.path.dirname(os.path.abspath(path))
         if os.path.exists(folder):
             subprocess.Popen(f'explorer "{folder}"')
         else:
