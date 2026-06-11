@@ -1,0 +1,6 @@
+tts_settings.json
+__pycache__/
+*.pyc
+*.wav
+*.mp3
+.env
